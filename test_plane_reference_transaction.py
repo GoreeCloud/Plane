@@ -1,4 +1,5 @@
 import concurrent.futures
+from contextlib import closing
 import sqlite3
 import tempfile
 import threading
@@ -24,14 +25,13 @@ class TransactionTests(unittest.TestCase):
         self.foreign = Scope(ident(1), ident(5), ident(6))
         self.member = Scope(ident(7), ident(2), ident(3))
         self.ref = Reference(RESERVED_SOURCE, "REF-ABC")
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.executescript(SCHEMA)
             db.executemany("INSERT INTO grants VALUES (?,?,?)",
                            [(s.actor, s.workspace, s.project) for s in (self.a, self.b, self.foreign)])
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=5)
-        self.addCleanup(db.close) if threading.current_thread() is threading.main_thread() else None
         return db
 
     def submit(self, scope, n, ref=None):
@@ -89,3 +89,11 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.submit(self.a, 10, Reference("INTEGRATION-MANAGED", "REF-ABC")), "deny-noncanonical-reference")
         self.assertEqual(self.submit(self.a, 10, Reference(None, None)), "deny-outside-namespace")
         self.assertEqual(self.count(), 0)
+
+    def test_other_granted_actor_cannot_replay(self):
+        self.assertEqual(self.submit(self.a, 10), "created")
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT INTO grants VALUES (?,?,?)",
+                       (self.member.actor, self.member.workspace, self.member.project))
+        self.assertEqual(self.submit(self.member, 10), "conflict")
+        self.assertEqual(self.count(), 1)
