@@ -9,3 +9,7 @@ Run `python3 -B -m unittest -v` from the repository root. Tests are entirely syn
 ## Transaction invariant fixture
 
 `plane_reference_transaction.py` uses an isolated SQLite fixture to demonstrate transactional grant lookup, workspace-wide uniqueness, exact actor/project/item replay, revocation and concurrent collision handling. This is not a second task store, an operational API, or an upstream migration. The production provider must enforce equivalent invariants within its own PostgreSQL transaction, including across all mutation entry points. Do not deploy the fixture or persist real records in it.
+
+## PostgreSQL fixture
+
+The files in `fixtures/postgres/` are a disposable synthetic schema and tests, not an upstream migration. Run only in a newly created isolated PostgreSQL 15 fixture database with no network or production credentials/data; the test runner uses the connection already configured for `psql` and is not an environment isolation tool. It creates a schema, uses typed UUIDs, a transaction-scoped grant row lock, unique indexes and conflict-safe insertion. Serial assertions and concurrent registration were exercised on PostgreSQL 15.7. The database owner can bypass the fixture function; no production permissions, provider adapter, real authentication, or migration is established. Use a bounded disposable container with no host mounts or exposed ports. Never run against a real service.
