@@ -13,7 +13,7 @@ CREATE TABLE grants (
 );
 CREATE TABLE registrations (
  workspace TEXT NOT NULL, source TEXT NOT NULL, reference TEXT NOT NULL,
- project TEXT NOT NULL, item TEXT NOT NULL UNIQUE,
+ project TEXT NOT NULL, actor TEXT NOT NULL, item TEXT NOT NULL UNIQUE,
  PRIMARY KEY (workspace, source, reference)
 );
 """
@@ -44,15 +44,15 @@ def register(connection, scope, reference, item):
             connection.rollback()
             return decision
         existing = connection.execute(
-            "SELECT project,item FROM registrations WHERE workspace=? AND source=? AND reference=?",
+            "SELECT project,actor,item FROM registrations WHERE workspace=? AND source=? AND reference=?",
             (scope.workspace, reference.source, reference.value)).fetchone()
         if existing is not None:
             connection.rollback()
-            return "replay" if tuple(existing) == (scope.project, item) else "conflict"
+            return "replay" if tuple(existing) == (scope.project, scope.actor, item) else "conflict"
         try:
             connection.execute(
-                "INSERT INTO registrations(workspace,source,reference,project,item) VALUES (?,?,?,?,?)",
-                (scope.workspace, reference.source, reference.value, scope.project, item))
+                "INSERT INTO registrations(workspace,source,reference,project,actor,item) VALUES (?,?,?,?,?,?)",
+                (scope.workspace, reference.source, reference.value, scope.project, scope.actor, item))
         except sqlite3.IntegrityError:
             connection.rollback()
             return "conflict"
