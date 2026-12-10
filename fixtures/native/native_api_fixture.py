@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Disposable native Plane API/DB integration fixture. No production credentials or data."""
+import os, sys, secrets, threading
+from pathlib import Path
+from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
+os.environ.setdefault("DJANGO_SETTINGS_MODULE","plane.settings.test")
+assert os.environ.get("POSTGRES_DB")=="plane_write_fixture"
+assert os.environ.get("POSTGRES_HOST")=="127.0.0.1"
+assert os.environ.get("REDIS_URL")=="redis://127.0.0.1:6379/0"
+import django
+django.setup()
+from django.conf import settings
+from django.core.management import call_command
+from django.db import connection, connections, IntegrityError, transaction
+from plane.db.models import User, Workspace, WorkspaceMember, Project, ProjectMember, State, Issue, APIToken
+from rest_framework.test import APIClient
+from plane.api.serializers.issue import IssueSerializer
+assert settings.DATABASES["default"]["NAME"]=="plane_write_fixture"
+assert settings.DATABASES["default"]["HOST"]=="127.0.0.1"
+SOURCE="integration-managed"
+def expect(v, message):
+    if not v: raise AssertionError(message)
+def code(r, expected, label):
+    print(label, r.status_code, flush=True)
+    expect(r.status_code in expected, label+" unexpected status")
+    return r
+def actor(label):
+    u=User.objects.create(email=label+"@example.invalid",username=label,is_active=True)
+    t=APIToken.objects.create(user=u,label="fixture",token=secrets.token_hex(24))
+    return u,t.token
+def workspace(u,slug):
+    w=Workspace.objects.create(name=slug,owner=u,slug=slug)
+    WorkspaceMember.objects.create(workspace=w,member=u,role=20)
+    return w
+def project(w,u,key):
+    p=Project.objects.create(name=key,identifier=key,workspace=w,created_by=u)
+    ProjectMember.objects.create(project=p,member=u,role=20,is_active=True)
+    State.objects.create(name="Todo",workspace=w,project=p,group="backlog",default=True)
+    return p
+def client(token=None):
+    c=APIClient()
+    if token: c.credentials(HTTP_X_API_KEY=token)
+    return c
+def url(w,p):
+    return f"/api/v1/workspaces/{w.slug}/projects/{p.id}/work-items/"
+def payload(ref,title="Fixture issue",source=SOURCE):
+    return {"name":title,"description_html":"<p>Synthetic fixture</p>","external_source":source,"external_id":ref}
+def reject_sql(fn,label):
+    try:
+        with transaction.atomic(): fn()
+    except IntegrityError:
+        print(label,"denied",flush=True)
+    else: raise AssertionError(label+" unexpectedly succeeded")
+# Synthetic fixture only: patch native serializer at its actual save boundary.
+from contextvars import ContextVar
+from contextlib import ExitStack, contextmanager
+from functools import wraps
+from rest_framework.exceptions import PermissionDenied
+from plane.api.views.issue import IssueListCreateAPIEndpoint, IssueDetailAPIEndpoint
+from plane_reference_policy import Scope
+from plane_provider_admission import evaluate
+
+@contextmanager
+def fixture_admission(grants):
+    current_request = ContextVar("fixture_request", default=None)
+    original_save = IssueSerializer.save
+    def wrap(view):
+        @wraps(view)
+        def invoke(self, request, *args, **kwargs):
+            token = current_request.set(request)
+            try:
+                return view(self, request, *args, **kwargs)
+            finally:
+                current_request.reset(token)
+        return invoke
+    def save(serializer, *args, **kwargs):
+        request = current_request.get()
+        if request is None:
+            raise PermissionDenied("Fixture request context required")
+        with transaction.atomic():
+            project = Project.objects.get(pk=serializer.context["project_id"])
+            locked = None
+            if serializer.instance is not None:
+                locked = Issue.objects.select_for_update().get(pk=serializer.instance.pk)
+                serializer.instance = locked
+            decision = evaluate(request, serializer, project, grants, locked_instance=locked)
+            if not decision.startswith("allow-"):
+                raise PermissionDenied("Reference admission denied")
+            return original_save(serializer, *args, **kwargs)
+    with ExitStack() as stack:
+        for cls, method in [(IssueListCreateAPIEndpoint, "post"), (IssueDetailAPIEndpoint, "put"), (IssueDetailAPIEndpoint, "patch")]:
+            stack.enter_context(patch.object(cls, method, wrap(getattr(cls, method))))
+        stack.enter_context(patch.object(IssueSerializer, "save", save))
+        yield
+
+
+def main():
+    # Explicit optional speed-up for retry only; full migrated-schema mode is the default.
+    if os.environ.get("GC_FIXTURE_MODEL_SYNC") == "1":
+        from django.apps import apps
+        from django.test.utils import override_settings
+        modules={app.label:None for app in apps.get_app_configs()}
+        with override_settings(MIGRATION_MODULES=modules):
+            call_command("migrate",run_syncdb=True,interactive=False,verbosity=0)
+        print("model-sync schema (not historical migration replay)",flush=True)
+    else:
+        call_command("migrate",interactive=False,verbosity=0)
+    print("native migrations complete",flush=True)
+    with connection.cursor() as c:
+        c.execute("SELECT current_database(),count(*) FROM public.issues")
+        expect(c.fetchone()==("plane_write_fixture",0),"not fresh")
+        c.execute("CREATE TABLE public.gc_synthetic_fixture_marker(marker text PRIMARY KEY)")
+        c.execute("INSERT INTO public.gc_synthetic_fixture_marker VALUES ('fresh-plane-synthetic-v1')")
+        c.execute(Path("/tmp/fixture-migration.sql").read_text())
+    print("fixture DDL applied to native schema",flush=True)
+    with patch("celery.app.task.Task.delay"):
+        owner,key=actor("fixtureowner"); outsider,otherkey=actor("fixtureoutsider")
+        w=workspace(owner,"fixture-workspace"); w2=workspace(owner,"fixture-other")
+        p=project(w,owner,"ONE"); q=project(w,owner,"TWO"); p2=project(w2,owner,"THREE")
+        base=url(w,p); second=url(w,q); other=url(w2,p2); c=client(key)
+        grants=frozenset(Scope(str(owner.id),str(proj.workspace_id),str(proj.id)) for proj in (p,q,p2))
+        with fixture_admission(grants):
+            created=code(c.post(base,payload("REF-NATIVE"),format="json"),{201},"native create")
+            iid=created.data["id"]
+            expect(created.data["external_source"]==SOURCE and created.data["external_id"]=="REF-NATIVE","create reference missing")
+            detail=base+str(iid)+"/"
+            for r in (c.get(detail),c.get(base,{"external_source":SOURCE,"external_id":"REF-NATIVE"})):
+                code(r,{200},"native independent readback")
+                expect(str(r.data["id"])==str(iid) and r.data["external_id"]=="REF-NATIVE" and r.data["external_source"]==SOURCE,"readback mismatch")
+            code(c.post(base,payload("REF-NATIVE"),format="json"),{409},"same-project duplicate")
+            code(c.post(second,payload("REF-NATIVE"),format="json"),{400,403,409},"cross-project duplicate")
+            code(c.post(other,payload("REF-NATIVE"),format="json"),{201},"independent workspace")
+            code(client(otherkey).post(base,payload("REF-FOREIGN"),format="json"),{401,403,404},"foreign actor create")
+            code(client(otherkey).get(detail),{401,403,404},"foreign actor read")
+            code(client().post(base,payload("REF-NOAUTH"),format="json"),{401,403},"anonymous create")
+            code(c.patch(detail,{"name":"Fixture updated"},format="json"),{200},"ordinary owned update")
+            code(c.patch(detail,{"external_source":"other-source"},format="json"),{400,403,409},"owned source immutable")
+            code(c.patch(detail,{"external_id":"REF-CHANGED"},format="json"),{400,403,409},"owned ref immutable")
+            unowned=code(c.post(base,payload("REF-OTHER","Other issue","other-source"),format="json"),{201},"ordinary foreign source")
+            code(c.patch(base+str(unowned.data["id"])+"/",{"external_source":SOURCE},format="json"),{400,403,409},"source-only adoption denied")
+            code(c.post(base,payload("plane-lower"),format="json"),{400,403,409},"invalid reference denied")
+            reject_sql(lambda: Issue.objects.filter(pk=iid).update(project=q),"project move")
+            reject_sql(lambda: Issue.objects.filter(pk=iid).update(external_id=None),"reference clear")
+            reject_sql(lambda: Issue.objects.filter(pk=iid)._raw_delete("default"),"hard deletion")
+            with connection.cursor() as cur:
+                cur.execute("UPDATE public.issues SET archived_at=current_date, deleted_at=now() WHERE id=%s",[iid])
+            code(c.post(base,payload("REF-NATIVE"),format="json"),{400,403,409},"tombstone reuse denied")
+            # Both native requests pass the API exists check before either save, using
+            # the real serializer save/model transaction after the test-only barrier.
+            barrier=threading.Barrier(2,timeout=10)
+            original=IssueSerializer.save
+            def synchronized(serializer,*args,**kwargs):
+                if serializer.validated_data.get("external_id")=="REF-RACE":
+                    barrier.wait()
+                return original(serializer,*args,**kwargs)
+            def submit(route):
+                try:
+                    return client(key).post(route,payload("REF-RACE"),format="json").status_code
+                finally: connections.close_all()
+            with patch.object(IssueSerializer,"save",synchronized),ThreadPoolExecutor(max_workers=2) as pool:
+                a=pool.submit(submit,base); b=pool.submit(submit,base)
+                statuses=sorted([a.result(timeout=20),b.result(timeout=20)])
+            print("native same-project concurrent POST",statuses,flush=True)
+            expect(statuses in ([201,400],[201,409]),"race statuses")
+            with connection.cursor() as cur:
+                cur.execute("SELECT count(*) FROM public.issues WHERE workspace_id=%s AND external_source=%s AND external_id='REF-RACE'",[w.id,SOURCE])
+                expect(cur.fetchone()[0]==1,"race duplicate")
+            # Existing authorized project member, not workspace owner.
+            WorkspaceMember.objects.create(workspace=w,member=outsider,role=15)
+            ProjectMember.objects.create(project=p,member=outsider,role=15,is_active=True)
+            member_result=client(otherkey).post(base,payload("REF-MEMBER"),format="json")
+            code(member_result,{403},"ordinary member reserved-source POST")
+            with connection.cursor() as cur:
+                cur.execute("SELECT count(*) FROM public.issues WHERE workspace_id=%s AND external_source=%s AND external_id='REF-MEMBER'",[w.id,SOURCE])
+                expect(cur.fetchone()[0]==0,"member wrote reserved reference")
+            code(client(otherkey).post(base,payload("REF-FORGED") | {"created_by":str(owner.id)},format="json"),{403},"forged actor denied")
+            code(client(otherkey).post(base,payload("REF-MEMBER-ORDINARY",source="other-source"),format="json"),{201},"ordinary member ordinary create")
+        print("NATIVE_PLANE_FIXTURE_PASSED",flush=True)
+if __name__=="__main__":
+    main()
