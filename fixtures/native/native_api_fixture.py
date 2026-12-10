@@ -105,7 +105,7 @@ def main():
             call_command("migrate",run_syncdb=True,interactive=False,verbosity=0)
         print("model-sync schema (not historical migration replay)",flush=True)
     else:
-        call_command("migrate",interactive=False,verbosity=0)
+        call_command("migrate",interactive=False,verbosity=1)
     print("native migrations complete",flush=True)
     with connection.cursor() as c:
         c.execute("SELECT current_database(),count(*) FROM public.issues")
