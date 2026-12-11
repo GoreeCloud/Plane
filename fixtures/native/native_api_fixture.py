@@ -140,6 +140,14 @@ def main():
             unowned=code(c.post(base,payload("REF-OTHER","Other issue","other-source"),format="json"),{201},"ordinary foreign source")
             code(c.patch(base+str(unowned.data["id"])+"/",{"external_source":SOURCE},format="json"),{400,403,409},"source-only adoption denied")
             code(c.post(base,payload("plane-lower"),format="json"),{400,403,409},"invalid reference denied")
+            # DB boundary must reject aliases even outside the patched API.
+            for alias in (" integration-managed ", "INTEGRATION-MANAGED", "\u00a0integration-managed\u2003"):
+                reject_sql(lambda: Issue.objects.filter(pk=unowned.data["id"]).update(external_source=alias),
+                           "direct database namespace alias adoption")
+            no_grant_project=project(w,owner,"NOGRANT")
+            code(c.post(url(w,no_grant_project),payload("REF-OWNER-NOGRANT"),format="json"),{403},"owner without project grant")
+            code(c.post(url(w,no_grant_project),payload("REF-OWNER-ORDINARY",source="other-source"),format="json"),{201},"owner ordinary create without grant")
+
             reject_sql(lambda: Issue.objects.filter(pk=iid).update(project=q),"project move")
             reject_sql(lambda: Issue.objects.filter(pk=iid).update(external_id=None),"reference clear")
             reject_sql(lambda: Issue.objects.filter(pk=iid)._raw_delete("default"),"hard deletion")
