@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Disposable native Plane API/DB integration fixture. No production credentials or data."""
-import os, sys, secrets, threading
+import os, sys, secrets, threading, time
 from pathlib import Path
 from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
@@ -61,8 +61,29 @@ from plane.api.views.issue import IssueListCreateAPIEndpoint, IssueDetailAPIEndp
 from plane_reference_policy import Scope
 from plane_provider_admission import evaluate
 
+def set_grant(scope, active):
+    # Test administrator only. Not a provider endpoint.
+    with connection.cursor() as cur:
+        cur.execute("""INSERT INTO public.gc_fixture_reference_grants
+          (actor_id,workspace_id,project_id,active) VALUES (%s,%s,%s,%s)
+          ON CONFLICT (actor_id,workspace_id,project_id)
+          DO UPDATE SET active=EXCLUDED.active""",
+          [scope.actor,scope.workspace,scope.project,active])
+
+
+def locked_grants(scope):
+    if not connection.in_atomic_block:
+        raise RuntimeError("grant lookup must share the write transaction")
+    with connection.cursor() as cur:
+        cur.execute("""SELECT active FROM public.gc_fixture_reference_grants
+          WHERE actor_id=%s AND workspace_id=%s AND project_id=%s FOR UPDATE""",
+          [scope.actor,scope.workspace,scope.project])
+        row=cur.fetchone()
+    return frozenset({scope}) if row and row[0] is True else frozenset()
+
+
 @contextmanager
-def fixture_admission(grants):
+def fixture_admission():
     current_request = ContextVar("fixture_request", default=None)
     original_save = IssueSerializer.save
     def wrap(view):
@@ -84,6 +105,8 @@ def fixture_admission(grants):
             if serializer.instance is not None:
                 locked = Issue.objects.select_for_update().get(pk=serializer.instance.pk)
                 serializer.instance = locked
+            scope=Scope(str(request.user.id),str(project.workspace_id),str(project.pk))
+            grants=locked_grants(scope)
             decision = evaluate(request, serializer, project, grants, locked_instance=locked)
             if not decision.startswith("allow-"):
                 raise PermissionDenied("Reference admission denied")
@@ -120,7 +143,9 @@ def main():
         p=project(w,owner,"ONE"); q=project(w,owner,"TWO"); p2=project(w2,owner,"THREE")
         base=url(w,p); second=url(w,q); other=url(w2,p2); c=client(key)
         grants=frozenset(Scope(str(owner.id),str(proj.workspace_id),str(proj.id)) for proj in (p,q,p2))
-        with fixture_admission(grants):
+        for grant in grants:
+            set_grant(grant, True)
+        with fixture_admission():
             created=code(c.post(base,payload("REF-NATIVE"),format="json"),{201},"native create")
             iid=created.data["id"]
             expect(created.data["external_source"]==SOURCE and created.data["external_id"]=="REF-NATIVE","create reference missing")
@@ -184,6 +209,48 @@ def main():
                 expect(cur.fetchone()[0]==0,"member wrote reserved reference")
             code(client(otherkey).post(base,payload("REF-FORGED") | {"created_by":str(owner.id)},format="json"),{403},"forged actor denied")
             code(client(otherkey).post(base,payload("REF-MEMBER-ORDINARY",source="other-source"),format="json"),{201},"ordinary member ordinary create")
+            # Revocation must be serialized against an in-flight native create.
+            scope=Scope(str(owner.id),str(w.id),str(p.id))
+            entered=threading.Event()
+            worker_pid=[]
+            original_lookup=locked_grants
+            def observe_lookup(value):
+                if value == scope:
+                    with connection.cursor() as cur:
+                        cur.execute("SELECT pg_backend_pid()")
+                        worker_pid.append(cur.fetchone()[0])
+                    entered.set()
+                return original_lookup(value)
+            def revoked_submit():
+                try:
+                    return client(key).post(base,payload("REF-REVOKE-RACE"),format="json").status_code
+                finally:
+                    connections.close_all()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with patch(__name__+".locked_grants",observe_lookup):
+                    with transaction.atomic():
+                        set_grant(scope,False)
+                        contender=pool.submit(revoked_submit)
+                        expect(entered.wait(10),"writer did not reach grant lookup")
+                        deadline=time.monotonic()+5
+                        blocked=False
+                        while time.monotonic()<deadline:
+                            with connection.cursor() as cur:
+                                cur.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))",[worker_pid[0]])
+                                blocked=cur.fetchone()[0]
+                            if blocked: break
+                            time.sleep(.05)
+                        expect(blocked,"writer did not wait for grant revocation")
+                    expect(contender.result(timeout=15)==403,"revoked in-flight writer was not denied")
+            print("revocation lock ordering and in-flight denial passed",flush=True)
+            code(c.post(base,payload("REF-REVOKED"),format="json"),{403},"revoked grant denied")
+            code(c.post(second,payload("REF-OTHER-GRANT"),format="json"),{201},"separate project grant preserved")
+            code(c.post(base,payload("REF-REVOKED-ORDINARY",source="other-source"),format="json"),{201},"ordinary write after revocation")
+            set_grant(scope,True)
+            code(c.post(base,payload("REF-REGRANTED"),format="json"),{201},"explicit regrant accepted")
+            expect(not Issue.objects.filter(workspace=w,external_source=SOURCE,
+                external_id__in=["REF-REVOKE-RACE","REF-REVOKED"]).exists(),"revoked references persisted")
+
         print("NATIVE_PLANE_FIXTURE_PASSED",flush=True)
 if __name__=="__main__":
     main()
