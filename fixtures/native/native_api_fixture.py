@@ -18,6 +18,8 @@ from django.db import connection, connections, IntegrityError, transaction
 from plane.db.models import User, Workspace, WorkspaceMember, Project, ProjectMember, State, Issue, APIToken
 from rest_framework.test import APIClient
 from plane.api.serializers.issue import IssueSerializer
+from plane.api.views.project import ProjectListCreateAPIEndpoint
+from plane.db.models.project import ROLE
 assert settings.DATABASES["default"]["NAME"]=="plane_write_fixture"
 assert settings.DATABASES["default"]["HOST"]=="127.0.0.1"
 SOURCE="integration-managed"
@@ -136,6 +138,185 @@ def fixture_admission():
         yield
 
 
+def project_url(workspace):
+    return f"/api/v1/workspaces/{workspace.slug}/projects/"
+
+
+def project_payload(name, identifier):
+    return {"name": name, "identifier": identifier, "description": "Synthetic project qualification"}
+
+
+def project_rows(workspace, *, name=None, identifier=None):
+    rows=Project.objects.filter(workspace=workspace,deleted_at__isnull=True)
+    if name is not None:
+        rows=rows.filter(name=name)
+    if identifier is not None:
+        rows=rows.filter(identifier=identifier)
+    return rows
+
+
+def verify_project(workspace, owner, name, identifier, key, response):
+    expect(response.status_code==201,"project creation failed")
+    from uuid import UUID
+    uid=UUID(str(response.data["id"]))
+    expect(response.data["identifier"]==identifier and response.data["name"]==name,
+           "project create response identity mismatch")
+    row=project_rows(workspace,name=name,identifier=identifier).get(pk=uid)
+    expect(ProjectMember.objects.filter(project=row,member=owner,
+           role=ROLE.ADMIN.value,is_active=True).count()==1,"creator role missing")
+    expect(State.objects.filter(project=row,workspace=workspace).count()>0,"default states missing")
+    got=code(client(key).get(project_url(workspace)+str(uid)+"/"),{200},"independent project UUID readback")
+    expect(str(got.data["id"])==str(uid) and got.data["identifier"]==identifier and
+           got.data["name"]==name,"project readback mismatch")
+    return row
+
+
+def project_token_admission(request, workspace):
+    """Candidate only: lock native token and membership before project creation."""
+    if not connection.in_atomic_block:
+        raise RuntimeError("project admission requires a transaction")
+    key=request.auth
+    if not isinstance(key,str) or not key or not request.user.is_authenticated:
+        return False
+    token=APIToken.objects.select_for_update().filter(
+        token=key,user_id=request.user.pk,is_active=True).first()
+    if token is None or (token.workspace_id is not None and token.workspace_id!=workspace.pk):
+        return False
+    member=WorkspaceMember.objects.select_for_update().filter(
+        workspace=workspace,member_id=request.user.pk,is_active=True,
+        role__in=[ROLE.ADMIN.value,ROLE.MEMBER.value]).first()
+    return member is not None and (token.expired_at is None or token.expired_at>timezone.now())
+
+
+@contextmanager
+def fixture_project_admission():
+    # Test-only view wrapper; never installed on the running service.
+    original=ProjectListCreateAPIEndpoint.post
+    @wraps(original)
+    def guarded(view,request,slug):
+        with transaction.atomic():
+            workspace=Workspace.objects.filter(slug=slug).first()
+            if workspace is None or not project_token_admission(request,workspace):
+                raise PermissionDenied("Project admission denied")
+            return original(view,request,slug)
+    with patch.object(ProjectListCreateAPIEndpoint,"post",guarded):
+        yield
+
+
+def qualify_project_creation(owner,key,w,w2):
+    # Independent native project route qualification, not the work-item wrapper.
+    route=project_url(w)
+    primary=client(key)
+    result=primary.post(route,project_payload("Fixture route project","pqual"),format="json")
+    row=verify_project(w,owner,"Fixture route project","PQUAL",key,result)
+    expect(row.network==2,"native project default visibility changed")
+    print("native project visibility workspace-visible",flush=True)
+    # Ambiguous success recovery: perform fresh read by known exact identity,
+    # not an automatic retry of a create with an uncertain outcome.
+    replay=primary.post(route,project_payload("Fixture route project","PQUAL"),format="json")
+    code(replay,{400,409},"native exact project duplicate")
+    code(primary.post(route,project_payload("Fixture other name","PQUAL"),format="json"),
+         {400,409},"native project identifier conflict")
+    code(primary.post(route,project_payload("Fixture route project","PDIFF"),format="json"),
+         {400,409},"native project name conflict")
+    expect(project_rows(w,identifier="PQUAL").count()==1,"duplicate project identifier")
+    expect(project_rows(w,name="Fixture route project").count()==1,"duplicate project name")
+    expect(not project_rows(w,identifier="PDIFF").exists(),"name conflict committed")
+    other=primary.post(project_url(w2),project_payload("Fixture route project","PQUAL"),format="json")
+    verify_project(w2,owner,"Fixture route project","PQUAL",key,other)
+
+    foreign,foreign_key=actor("fixtureprojectforeign")
+    guest,guest_key=actor("fixtureprojectguest")
+    WorkspaceMember.objects.create(workspace=w,member=guest,role=ROLE.GUEST.value,is_active=True)
+    code(client().post(route,project_payload("Fixture anonymous","PANON"),format="json"),{401,403},"anonymous project create denied")
+    code(client(foreign_key).post(route,project_payload("Fixture foreign","PFOR"),format="json"),{401,403,404},"foreign project create denied")
+    code(client(guest_key).post(route,project_payload("Fixture guest","PGUEST"),format="json"),{401,403},"guest project create denied")
+    member,member_key=actor("fixtureprojectmember")
+    membership=WorkspaceMember.objects.create(workspace=w,member=member,role=ROLE.MEMBER.value,is_active=True)
+    ordinary=client(member_key).post(route,project_payload("Fixture member","PMEMBER"),format="json")
+    verify_project(w,member,"Fixture member","PMEMBER",member_key,ordinary)
+    WorkspaceMember.objects.filter(pk=membership.pk).update(is_active=False)
+    code(client(member_key).post(route,project_payload("Fixture inactive","PINACTIVE"),format="json"),{401,403},"inactive member project create denied")
+    expect(not project_rows(w,identifier="PANON").exists() and
+           not project_rows(w,identifier="PFOR").exists() and
+           not project_rows(w,identifier="PGUEST").exists() and
+           not project_rows(w,identifier="PINACTIVE").exists(),"denied project persisted")
+
+    # Force both real native requests to reach the insert boundary.
+    # Distinct keys for the same actor avoid incidental last-used token locking.
+    alternate=APIToken.objects.create(user=owner,label="project race fixture",token=secrets.token_hex(24))
+    manager=Project.objects
+    original_create=manager.create
+    for mode,identifier_a,identifier_b,name_a,name_b in (
+        ("identifier","PRACEID","PRACEID","Fixture race first","Fixture race second"),
+        ("name","PRACEN1","PRACEN2","Fixture race name","Fixture race name"),
+    ):
+        barrier=threading.Barrier(2,timeout=10)
+        def synchronized_create(*args,**kwargs):
+            if kwargs.get("identifier") in (identifier_a,identifier_b):
+                barrier.wait()
+            return original_create(*args,**kwargs)
+        def submit(token,name,identifier):
+            try:
+                return client(token).post(route,project_payload(name,identifier),format="json").status_code
+            finally:
+                connections.close_all()
+        with patch.object(manager,"create",synchronized_create),ThreadPoolExecutor(max_workers=2) as pool:
+            a=pool.submit(submit,key,name_a,identifier_a)
+            b=pool.submit(submit,alternate.token,name_b,identifier_b)
+            statuses=sorted([a.result(timeout=20),b.result(timeout=20)])
+        print("native project concurrent "+mode,statuses,flush=True)
+        expect(statuses in ([201,400],[201,409]),"project race returned unexpected status")
+        winners=(project_rows(w,identifier=identifier_a) if mode=="identifier"
+                 else project_rows(w,name=name_a))
+        expect(winners.count()==1,"project race duplicate or missing")
+        winner=winners.get()
+        expect(ProjectMember.objects.filter(project=winner,member=owner,role=ROLE.ADMIN.value).count()==1,
+               "race winner creator membership invalid")
+        expect(State.objects.filter(project=winner).exists(),"race winner missing default states")
+
+    bound=APIToken.objects.create(user=owner,workspace=w,label="bound project fixture",token=secrets.token_hex(24))
+    # Record actual native behavior without assuming that workspace binding
+    # is enforced by the upstream authentication implementation.
+    baseline=client(bound.token).post(project_url(w2),project_payload("Fixture bound baseline","PBASELINE"),format="json")
+    print("native workspace-bound key outside workspace observation",baseline.status_code,flush=True)
+    expect(baseline.status_code in (201,401,403),"unexpected native workspace-bound result")
+    expect(project_rows(w2,identifier="PBASELINE").count()==(1 if baseline.status_code==201 else 0),
+           "native bound-key observation mismatch")
+    with fixture_project_admission():
+        valid=client(bound.token).post(route,project_payload("Fixture bound project","PBOUND"),format="json")
+        verify_project(w,owner,"Fixture bound project","PBOUND",bound.token,valid)
+        code(client(bound.token).post(project_url(w2),project_payload("Fixture guarded project","PGUARD"),format="json"),
+             {403},"guarded workspace-bound key outside workspace denied")
+        expect(not project_rows(w2,identifier="PGUARD").exists(),"guarded project persisted")
+        # Membership removal after initial provider permission check.
+        active=WorkspaceMember.objects.create(workspace=w,member=foreign,role=ROLE.MEMBER.value,is_active=True)
+        entered=threading.Event()
+        resume=threading.Event()
+        original_admit=project_token_admission
+        def paused(request,workspace):
+            if request.user.pk==foreign.pk:
+                entered.set()
+                expect(resume.wait(10),"project membership fixture timed out")
+            return original_admit(request,workspace)
+        def revoked_submit():
+            try:
+                return client(foreign_key).post(route,project_payload("Fixture removed member","PREMOVED"),format="json").status_code
+            finally:
+                connections.close_all()
+        with patch(__name__+".project_token_admission",paused),ThreadPoolExecutor(max_workers=1) as pool:
+            pending=pool.submit(revoked_submit)
+            try:
+                expect(entered.wait(10),"project request did not reach admission")
+                WorkspaceMember.objects.filter(pk=active.pk).update(is_active=False)
+            finally:
+                resume.set()
+            expect(pending.result(timeout=15)==403,"removed member project creation was not denied")
+        expect(not project_rows(w,identifier="PREMOVED").exists(),"removed member project persisted")
+        print("guarded project membership revocation race passed",flush=True)
+    print("NATIVE_PROJECT_CREATION_FIXTURE_PASSED",flush=True)
+
+
 def main():
     # Explicit optional speed-up for retry only; full migrated-schema mode is the default.
     if os.environ.get("GC_FIXTURE_MODEL_SYNC") == "1":
@@ -158,6 +339,7 @@ def main():
     with patch("celery.app.task.Task.delay"):
         owner,key=actor("fixtureowner"); outsider,otherkey=actor("fixtureoutsider")
         w=workspace(owner,"fixture-workspace"); w2=workspace(owner,"fixture-other")
+        qualify_project_creation(owner,key,w,w2)
         p=project(w,owner,"ONE"); q=project(w,owner,"TWO"); p2=project(w2,owner,"THREE")
         base=url(w,p); second=url(w,q); other=url(w2,p2); c=client(key)
         grants=frozenset(Scope(str(owner.id),str(proj.workspace_id),str(proj.id)) for proj in (p,q,p2))
