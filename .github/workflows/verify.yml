@@ -1,0 +1,27 @@
+name: Verify Plane enhancements
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fetch exact revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init .
+          git fetch --no-tags --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Run synthetic policy tests
+        run: python3 -B -m unittest -v
+      - name: Pull digest-pinned PostgreSQL fixture image
+        run: docker pull postgres@sha256:468d34fefd6338031787c7b8e94078975b3aaf4d66c7ead25c39cd3ba46a15c6
+      - name: Run isolated PostgreSQL transaction and privilege qualification
+        run: timeout 70s sh fixtures/postgres/run-isolated.sh
