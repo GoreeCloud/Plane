@@ -2,9 +2,9 @@
 
 | Document control | Value |
 | --- | --- |
-| Internal document revision | rev.2 |
+| Internal document revision | rev.3 |
 | External document version | Not assigned |
-| Last edited | 2026-12-12T10:10:07+00:00 |
+| Last edited | 2026-12-12T10:15:20+00:00 |
 
 `plane_reference_policy.py` is a dependency-free candidate for the provider-side external-reference admission layer. A trusted adapter must derive the authenticated actor, workspace and project from server-side authentication and authorization, load grants from trusted configuration, and pass the existing and effective proposed references on updates. Never derive grants or identity from a request body. The example namespace is fictional and not a deployment setting.
 
@@ -49,3 +49,7 @@ The native fixture now stores synthetic actor/workspace/project grants in a Post
 ## Token-bound native fixture grant candidate
 
 The isolated grant table now binds the exact native API token UUID, actor, workspace and project. At serializer admission, use only the authenticated request context, lock and revalidate the token row, require active/unexpired status and matching actor and any configured workspace, then lock the exact grant row within the same transaction. A different token for the same user cannot inherit the designated grant. Synthetic native cases cover the alternate key, ordinary write preservation, workspace-bound grant and wrong-workspace refusal. These are fixture-only changes: token/grant lifecycle, other API/UI/bulk routes, provider wiring and production migration/recovery remain unqualified. No production configuration or real token is included. Native test results must be recorded separately; passing offline tests does not establish write admission.
+
+## Token lifecycle race candidate
+
+Recheck token expiration after obtaining the grant-row lock, because waiting for that lock may consume the token lifetime even when the token row itself is locked. The native fixture exercises disable after successful authentication before token admission, denial while disabled, explicit reenable, and expiry during actual grant-lock contention with PostgreSQL blocking evidence. No unauthorized reserved row may persist. These are synthetic fixture changes, not production provider integration; native execution results must be recorded separately. Token lifecycle changes for ordinary writes and other entry points are not qualified by these tests.

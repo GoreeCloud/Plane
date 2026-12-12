@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Disposable native Plane API/DB integration fixture. No production credentials or data."""
 import os, sys, secrets, threading, time
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
@@ -92,6 +93,10 @@ def locked_grants(scope, request):
           WHERE token_id=%s AND actor_id=%s AND workspace_id=%s AND project_id=%s FOR UPDATE""",
           [token.pk,scope.actor,scope.workspace,scope.project])
         row=cur.fetchone()
+    # Waiting for the grant row can consume the remaining token lifetime.
+    # The token lock prevents concurrent mutation, not passage of time.
+    if token.expired_at is not None and token.expired_at <= timezone.now():
+        return frozenset()
     return frozenset({scope}) if row and row[0] is True else frozenset()
 
 
@@ -234,6 +239,72 @@ def main():
             code(client(bound.token).post(base,payload("REF-BOUND-KEY"),format="json"),{201},"workspace-bound granted key accepted")
             code(client(bound.token).post(other,payload("REF-WRONG-WORKSPACE-KEY"),format="json"),{403},"workspace-bound key outside workspace denied")
             expect(not Issue.objects.filter(workspace=w2,external_source=SOURCE,external_id="REF-WRONG-WORKSPACE-KEY").exists(),"wrong workspace key persisted reference")
+            # Native authentication has completed when the serializer boundary
+            # is reached. Disable the designated token before its row lock.
+            lifecycle_scope=Scope(str(owner.id),str(w.id),str(p.id))
+            entered_token=threading.Event()
+            resume_token=threading.Event()
+            lifecycle_lookup=locked_grants
+            def pause_token(value, request):
+                if value==lifecycle_scope:
+                    entered_token.set()
+                    expect(resume_token.wait(10),"token lifecycle fixture timed out")
+                return lifecycle_lookup(value,request)
+            def lifecycle_submit(token, ref):
+                try:
+                    return client(token).post(base,payload(ref),format="json").status_code
+                finally:
+                    connections.close_all()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with patch(__name__+".locked_grants",pause_token):
+                    contender=pool.submit(lifecycle_submit,bound.token,"REF-TOKEN-DISABLED-RACE")
+                    try:
+                        expect(entered_token.wait(10),"native request did not authenticate")
+                        APIToken.objects.filter(pk=bound.pk).update(is_active=False)
+                    finally:
+                        resume_token.set()
+                    expect(contender.result(timeout=15)==403,"disabled in-flight token was not denied")
+            code(client(bound.token).post(base,payload("REF-TOKEN-DISABLED"),format="json"),{401,403},"disabled token denied")
+            APIToken.objects.filter(pk=bound.pk).update(is_active=True)
+            code(client(bound.token).post(base,payload("REF-TOKEN-REENABLED"),format="json"),{201},"explicit token reenable accepted")
+            print("authenticated token disable race passed",flush=True)
+
+            # Hold only the grant row. The native writer must reach that lock
+            # before expiry; then expiry must be checked again after it wakes.
+            expiring=APIToken.objects.create(user=owner,workspace=w,label="expiry fixture",
+                token=secrets.token_hex(24),expired_at=timezone.now()+timedelta(seconds=4))
+            set_grant(lifecycle_scope,True,expiring.pk)
+            expiry_entered=threading.Event()
+            expiry_pid=[]
+            def observe_expiry(value,request):
+                if value==lifecycle_scope:
+                    with connection.cursor() as cur:
+                        cur.execute("SELECT pg_backend_pid()")
+                        expiry_pid.append(cur.fetchone()[0])
+                    expiry_entered.set()
+                return lifecycle_lookup(value,request)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with patch(__name__+".locked_grants",observe_expiry):
+                    with transaction.atomic():
+                        set_grant(lifecycle_scope,True,expiring.pk)
+                        contender=pool.submit(lifecycle_submit,expiring.token,"REF-TOKEN-EXPIRY-RACE")
+                        expect(expiry_entered.wait(3),"expiry writer did not authenticate")
+                        blocked=False
+                        until=time.monotonic()+2
+                        while time.monotonic()<until and timezone.now()<expiring.expired_at:
+                            with connection.cursor() as cur:
+                                cur.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))",[expiry_pid[0]])
+                                blocked=cur.fetchone()[0]
+                            if blocked: break
+                            time.sleep(.05)
+                        expect(blocked,"expiry writer did not reach grant lock before expiry")
+                        while timezone.now()<=expiring.expired_at:
+                            time.sleep(.05)
+                    expect(contender.result(timeout=15)==403,"expired in-flight token was not denied")
+            code(client(expiring.token).post(base,payload("REF-TOKEN-EXPIRED"),format="json"),{401,403},"expired token denied")
+            expect(not Issue.objects.filter(workspace=w,external_source=SOURCE,external_id__in=[
+                "REF-TOKEN-DISABLED-RACE","REF-TOKEN-DISABLED","REF-TOKEN-EXPIRY-RACE","REF-TOKEN-EXPIRED"]).exists(),"invalid token reference persisted")
+            print("token expiry during grant lock wait passed",flush=True)
             # Revocation must be serialized against an in-flight native create.
             scope=Scope(str(owner.id),str(w.id),str(p.id))
             entered=threading.Event()
