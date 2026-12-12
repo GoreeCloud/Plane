@@ -653,6 +653,37 @@ def main():
                  "independent write after lock timeout")
 
 
+            # Exercise actual PostgreSQL statement cancellation after insert,
+            # before the candidate transaction can commit. Never retry the
+            # cancelled request. Verify rollback via independent API and DB reads.
+            original_create=IssueSerializer.create
+            insert_observed=[]
+            def delayed_create(serializer,validated_data):
+                item=original_create(serializer,validated_data)
+                if validated_data.get("external_id")=="REF-STATEMENT-TIMEOUT":
+                    expect(connection.in_atomic_block,"insert outside admission transaction")
+                    expect(Issue.objects.filter(pk=item.pk).exists(),"insert was not observed")
+                    insert_observed.append(str(item.pk))
+                    with connection.cursor() as cur:
+                        cur.execute("SHOW statement_timeout")
+                        expect(cur.fetchone()[0]=="15s","statement timeout not configured")
+                        cur.execute("SELECT pg_sleep(16)")
+                    raise AssertionError("statement was not cancelled")
+                return item
+            with patch.object(IssueSerializer,"create",delayed_create):
+                started=time.monotonic()
+                result=code(c.post(base,payload("REF-STATEMENT-TIMEOUT"),format="json"),{503},
+                            "statement cancellation after insert")
+                elapsed=time.monotonic()-started
+            expect(len(insert_observed)==1 and 14<=elapsed<25,"statement cancellation bounds invalid")
+            expect(not Issue.objects.filter(pk=insert_observed[0]).exists(),"cancelled row persisted")
+            expect(not Issue.objects.filter(workspace=w,external_source=SOURCE,
+                external_id="REF-STATEMENT-TIMEOUT").exists(),"cancelled reference persisted")
+            code(client(key).get(base+insert_observed[0]+"/"),{404},"cancelled UUID absent on API readback")
+            code(c.post(base,payload("REF-AFTER-STATEMENT-TIMEOUT"),format="json"),{201},
+                 "independent write after statement cancellation")
+            print("statement cancellation rollback passed",round(elapsed,2),"seconds",flush=True)
+
         print("NATIVE_PLANE_FIXTURE_PASSED",flush=True)
 if __name__=="__main__":
     main()
