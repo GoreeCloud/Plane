@@ -18,11 +18,12 @@ LOCK TABLE public.issues IN ACCESS EXCLUSIVE MODE;
 -- Synthetic grant authority; no credentials, no production installation.
 -- Retain rows on revocation to serialize admission and revocation.
 CREATE TABLE public.gc_fixture_reference_grants (
+ token_id uuid NOT NULL,
  actor_id uuid NOT NULL,
  workspace_id uuid NOT NULL,
  project_id uuid NOT NULL,
  active boolean NOT NULL DEFAULT false,
- PRIMARY KEY (actor_id, workspace_id, project_id)
+ PRIMARY KEY (token_id, actor_id, workspace_id, project_id)
 );
 REVOKE ALL ON public.gc_fixture_reference_grants FROM PUBLIC;
 

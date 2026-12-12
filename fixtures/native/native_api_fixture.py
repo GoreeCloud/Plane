@@ -11,6 +11,7 @@ assert os.environ.get("REDIS_URL")=="redis://127.0.0.1:6379/0"
 import django
 django.setup()
 from django.conf import settings
+from django.utils import timezone
 from django.core.management import call_command
 from django.db import connection, connections, IntegrityError, transaction
 from plane.db.models import User, Workspace, WorkspaceMember, Project, ProjectMember, State, Issue, APIToken
@@ -61,23 +62,35 @@ from plane.api.views.issue import IssueListCreateAPIEndpoint, IssueDetailAPIEndp
 from plane_reference_policy import Scope
 from plane_provider_admission import evaluate
 
-def set_grant(scope, active):
+def set_grant(scope, active, token_id):
     # Test administrator only. Not a provider endpoint.
     with connection.cursor() as cur:
         cur.execute("""INSERT INTO public.gc_fixture_reference_grants
-          (actor_id,workspace_id,project_id,active) VALUES (%s,%s,%s,%s)
-          ON CONFLICT (actor_id,workspace_id,project_id)
+          (token_id,actor_id,workspace_id,project_id,active) VALUES (%s,%s,%s,%s,%s)
+          ON CONFLICT (token_id,actor_id,workspace_id,project_id)
           DO UPDATE SET active=EXCLUDED.active""",
-          [scope.actor,scope.workspace,scope.project,active])
+          [token_id,scope.actor,scope.workspace,scope.project,active])
 
 
-def locked_grants(scope):
+def locked_grants(scope, request):
     if not connection.in_atomic_block:
         raise RuntimeError("grant lookup must share the write transaction")
+    # Native authentication provides request.auth, never accept a payload key.
+    # Lock and revalidate the exact token before looking up its grant.
+    authenticated_token = request.auth
+    if not isinstance(authenticated_token, str) or not authenticated_token:
+        return frozenset()
+    token = APIToken.objects.select_for_update().filter(
+        token=authenticated_token, user_id=scope.actor, is_active=True,
+    ).first()
+    if token is None or (token.expired_at is not None and token.expired_at <= timezone.now()):
+        return frozenset()
+    if token.workspace_id is not None and str(token.workspace_id) != scope.workspace:
+        return frozenset()
     with connection.cursor() as cur:
         cur.execute("""SELECT active FROM public.gc_fixture_reference_grants
-          WHERE actor_id=%s AND workspace_id=%s AND project_id=%s FOR UPDATE""",
-          [scope.actor,scope.workspace,scope.project])
+          WHERE token_id=%s AND actor_id=%s AND workspace_id=%s AND project_id=%s FOR UPDATE""",
+          [token.pk,scope.actor,scope.workspace,scope.project])
         row=cur.fetchone()
     return frozenset({scope}) if row and row[0] is True else frozenset()
 
@@ -106,7 +119,7 @@ def fixture_admission():
                 locked = Issue.objects.select_for_update().get(pk=serializer.instance.pk)
                 serializer.instance = locked
             scope=Scope(str(request.user.id),str(project.workspace_id),str(project.pk))
-            grants=locked_grants(scope)
+            grants=locked_grants(scope, request)
             decision = evaluate(request, serializer, project, grants, locked_instance=locked)
             if not decision.startswith("allow-"):
                 raise PermissionDenied("Reference admission denied")
@@ -143,8 +156,9 @@ def main():
         p=project(w,owner,"ONE"); q=project(w,owner,"TWO"); p2=project(w2,owner,"THREE")
         base=url(w,p); second=url(w,q); other=url(w2,p2); c=client(key)
         grants=frozenset(Scope(str(owner.id),str(proj.workspace_id),str(proj.id)) for proj in (p,q,p2))
+        token_id=APIToken.objects.get(token=key).pk
         for grant in grants:
-            set_grant(grant, True)
+            set_grant(grant, True, token_id)
         with fixture_admission():
             created=code(c.post(base,payload("REF-NATIVE"),format="json"),{201},"native create")
             iid=created.data["id"]
@@ -209,18 +223,29 @@ def main():
                 expect(cur.fetchone()[0]==0,"member wrote reserved reference")
             code(client(otherkey).post(base,payload("REF-FORGED") | {"created_by":str(owner.id)},format="json"),{403},"forged actor denied")
             code(client(otherkey).post(base,payload("REF-MEMBER-ORDINARY",source="other-source"),format="json"),{201},"ordinary member ordinary create")
+            # A second key for the very same actor is not the designated key.
+            alternate=APIToken.objects.create(user=owner,label="alternate fixture",token=secrets.token_hex(24))
+            code(client(alternate.token).post(base,payload("REF-OTHER-KEY"),format="json"),{403},"same actor ungranted key denied")
+            code(client(alternate.token).post(base,payload("REF-OTHER-KEY-ORDINARY",source="other-source"),format="json"),{201},"same actor ordinary write preserved")
+            expect(not Issue.objects.filter(workspace=w,external_source=SOURCE,external_id="REF-OTHER-KEY").exists(),"ungranted key persisted reference")
+            bound=APIToken.objects.create(user=owner,workspace=w,label="workspace fixture",token=secrets.token_hex(24))
+            set_grant(Scope(str(owner.id),str(w.id),str(p.id)),True,bound.pk)
+            set_grant(Scope(str(owner.id),str(w2.id),str(p2.id)),True,bound.pk)
+            code(client(bound.token).post(base,payload("REF-BOUND-KEY"),format="json"),{201},"workspace-bound granted key accepted")
+            code(client(bound.token).post(other,payload("REF-WRONG-WORKSPACE-KEY"),format="json"),{403},"workspace-bound key outside workspace denied")
+            expect(not Issue.objects.filter(workspace=w2,external_source=SOURCE,external_id="REF-WRONG-WORKSPACE-KEY").exists(),"wrong workspace key persisted reference")
             # Revocation must be serialized against an in-flight native create.
             scope=Scope(str(owner.id),str(w.id),str(p.id))
             entered=threading.Event()
             worker_pid=[]
             original_lookup=locked_grants
-            def observe_lookup(value):
+            def observe_lookup(value, request):
                 if value == scope:
                     with connection.cursor() as cur:
                         cur.execute("SELECT pg_backend_pid()")
                         worker_pid.append(cur.fetchone()[0])
                     entered.set()
-                return original_lookup(value)
+                return original_lookup(value, request)
             def revoked_submit():
                 try:
                     return client(key).post(base,payload("REF-REVOKE-RACE"),format="json").status_code
@@ -229,7 +254,7 @@ def main():
             with ThreadPoolExecutor(max_workers=1) as pool:
                 with patch(__name__+".locked_grants",observe_lookup):
                     with transaction.atomic():
-                        set_grant(scope,False)
+                        set_grant(scope,False,token_id)
                         contender=pool.submit(revoked_submit)
                         expect(entered.wait(10),"writer did not reach grant lookup")
                         deadline=time.monotonic()+5
@@ -246,7 +271,7 @@ def main():
             code(c.post(base,payload("REF-REVOKED"),format="json"),{403},"revoked grant denied")
             code(c.post(second,payload("REF-OTHER-GRANT"),format="json"),{201},"separate project grant preserved")
             code(c.post(base,payload("REF-REVOKED-ORDINARY",source="other-source"),format="json"),{201},"ordinary write after revocation")
-            set_grant(scope,True)
+            set_grant(scope,True,token_id)
             code(c.post(base,payload("REF-REGRANTED"),format="json"),{201},"explicit regrant accepted")
             expect(not Issue.objects.filter(workspace=w,external_source=SOURCE,
                 external_id__in=["REF-REVOKE-RACE","REF-REVOKED"]).exists(),"revoked references persisted")
