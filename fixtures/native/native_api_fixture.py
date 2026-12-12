@@ -90,6 +90,21 @@ def locked_grants(scope, request):
         return frozenset()
     if token.workspace_id is not None and str(token.workspace_id) != scope.workspace:
         return frozenset()
+    # A previously granted actor must still be an eligible project member.
+    # Revalidate under row locks after native permissions and before the grant.
+    workspace_member = WorkspaceMember.objects.select_for_update().filter(
+        workspace_id=scope.workspace, member_id=scope.actor, is_active=True,
+        role__in=[ROLE.ADMIN.value, ROLE.MEMBER.value],
+    ).first()
+    if workspace_member is None:
+        return frozenset()
+    project_member = ProjectMember.objects.select_for_update().filter(
+        workspace_id=scope.workspace, project_id=scope.project,
+        member_id=scope.actor, is_active=True,
+        role__in=[ROLE.ADMIN.value, ROLE.MEMBER.value],
+    ).first()
+    if project_member is None:
+        return frozenset()
     with connection.cursor() as cur:
         cur.execute("""SELECT active FROM public.gc_fixture_reference_grants
           WHERE token_id=%s AND actor_id=%s AND workspace_id=%s AND project_id=%s FOR UPDATE""",
@@ -410,6 +425,48 @@ def main():
                 expect(cur.fetchone()[0]==0,"member wrote reserved reference")
             code(client(otherkey).post(base,payload("REF-FORGED") | {"created_by":str(owner.id)},format="json"),{403},"forged actor denied")
             code(client(otherkey).post(base,payload("REF-MEMBER-ORDINARY",source="other-source"),format="json"),{201},"ordinary member ordinary create")
+            # A grant cannot outlive actual eligible workspace/project membership.
+            member_scope=Scope(str(outsider.pk),str(w.pk),str(p.pk))
+            member_token=APIToken.objects.get(token=otherkey)
+            set_grant(member_scope,True,member_token.pk)
+            code(client(otherkey).post(base,payload("REF-MEMBER-GRANTED"),format="json"),{201},
+                 "eligible granted member accepted")
+            member_row=ProjectMember.objects.get(project=p,member=outsider)
+            workspace_row=WorkspaceMember.objects.get(workspace=w,member=outsider)
+            original_membership_lookup=locked_grants
+            for field, model, row, value, restored, ref in (
+                ("is_active",ProjectMember,member_row,False,True,"REF-PROJECT-REMOVED"),
+                ("role",ProjectMember,member_row,ROLE.GUEST.value,ROLE.MEMBER.value,"REF-PROJECT-DOWNGRADED"),
+                ("is_active",WorkspaceMember,workspace_row,False,True,"REF-WORKSPACE-REMOVED"),
+            ):
+                entered=threading.Event()
+                resume=threading.Event()
+                def pause_membership(scope,request):
+                    if scope==member_scope:
+                        entered.set()
+                        expect(resume.wait(10),"membership pause timed out")
+                    return original_membership_lookup(scope,request)
+                def member_submit():
+                    try:
+                        return client(otherkey).post(base,payload(ref),format="json").status_code
+                    finally:
+                        connections.close_all()
+                try:
+                    with patch(__name__+".locked_grants",pause_membership),ThreadPoolExecutor(max_workers=1) as pool:
+                        pending=pool.submit(member_submit)
+                        try:
+                            expect(entered.wait(10),"request did not pass initial permission")
+                            model.objects.filter(pk=row.pk).update(**{field:value})
+                        finally:
+                            resume.set()
+                        expect(pending.result(timeout=15)==403,"stale membership admitted reserved write")
+                    expect(not Issue.objects.filter(workspace=w,external_source=SOURCE,external_id=ref).exists(),
+                           "denied membership write persisted")
+                    print("membership race denied",ref,flush=True)
+                finally:
+                    model.objects.filter(pk=row.pk).update(**{field:restored})
+            code(client(otherkey).post(base,payload("REF-MEMBER-RESTORED"),format="json"),{201},
+                 "restored eligible member accepted")
             # A second key for the very same actor is not the designated key.
             alternate=APIToken.objects.create(user=owner,label="alternate fixture",token=secrets.token_hex(24))
             code(client(alternate.token).post(base,payload("REF-OTHER-KEY"),format="json"),{403},"same actor ungranted key denied")
