@@ -14,7 +14,7 @@ django.setup()
 from django.conf import settings
 from django.utils import timezone
 from django.core.management import call_command
-from django.db import connection, connections, IntegrityError, transaction
+from django.db import connection, connections, IntegrityError, OperationalError, transaction
 from plane.db.models import User, Workspace, WorkspaceMember, Project, ProjectMember, State, Issue, APIToken
 from rest_framework.test import APIClient
 from plane.api.serializers.issue import IssueSerializer
@@ -60,7 +60,7 @@ def reject_sql(fn,label):
 from contextvars import ContextVar
 from contextlib import ExitStack, contextmanager
 from functools import wraps
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import APIException, PermissionDenied
 from plane.api.views.issue import IssueListCreateAPIEndpoint, IssueDetailAPIEndpoint
 from plane_reference_policy import Scope
 from plane_provider_admission import evaluate
@@ -117,6 +117,21 @@ def locked_grants(scope, request):
     return frozenset({scope}) if row and row[0] is True else frozenset()
 
 
+class AdmissionBusy(APIException):
+    status_code = 503
+    default_detail = "Admission temporarily unavailable; verify outcome before any new write."
+    default_code = "admission_busy"
+
+
+def bounded_admission():
+    # Transaction-local statement/lock limits, never session-wide settings.
+    if not connection.in_atomic_block:
+        raise RuntimeError("bounded admission requires a transaction")
+    with connection.cursor() as cur:
+        cur.execute("SET LOCAL lock_timeout = '6s'")
+        cur.execute("SET LOCAL statement_timeout = '15s'")
+
+
 @contextmanager
 def fixture_admission():
     current_request = ContextVar("fixture_request", default=None)
@@ -134,18 +149,27 @@ def fixture_admission():
         request = current_request.get()
         if request is None:
             raise PermissionDenied("Fixture request context required")
-        with transaction.atomic():
-            project = Project.objects.get(pk=serializer.context["project_id"])
-            locked = None
-            if serializer.instance is not None:
-                locked = Issue.objects.select_for_update().get(pk=serializer.instance.pk)
-                serializer.instance = locked
-            scope=Scope(str(request.user.id),str(project.workspace_id),str(project.pk))
-            grants=locked_grants(scope, request)
-            decision = evaluate(request, serializer, project, grants, locked_instance=locked)
-            if not decision.startswith("allow-"):
-                raise PermissionDenied("Reference admission denied")
-            return original_save(serializer, *args, **kwargs)
+        try:
+            with transaction.atomic():
+                bounded_admission()
+                project = Project.objects.get(pk=serializer.context["project_id"])
+                locked = None
+                if serializer.instance is not None:
+                    locked = Issue.objects.select_for_update().get(pk=serializer.instance.pk)
+                    serializer.instance = locked
+                scope=Scope(str(request.user.id),str(project.workspace_id),str(project.pk))
+                grants=locked_grants(scope, request)
+                decision = evaluate(request, serializer, project, grants, locked_instance=locked)
+                if not decision.startswith("allow-"):
+                    raise PermissionDenied("Reference admission denied")
+                return original_save(serializer, *args, **kwargs)
+        except OperationalError as exc:
+            # The atomic block has exited/rolled back before classification.
+            # Only PostgreSQL lock/statement cancellation is mapped to 503.
+            cause = exc.__cause__
+            if getattr(cause, "sqlstate", getattr(cause, "pgcode", None)) in {"55P03", "57014"}:
+                raise AdmissionBusy() from None
+            raise
     with ExitStack() as stack:
         for cls, method in [(IssueListCreateAPIEndpoint, "post"), (IssueDetailAPIEndpoint, "put"), (IssueDetailAPIEndpoint, "patch")]:
             stack.enter_context(patch.object(cls, method, wrap(getattr(cls, method))))
@@ -585,6 +609,49 @@ def main():
             code(c.post(base,payload("REF-REGRANTED"),format="json"),{201},"explicit regrant accepted")
             expect(not Issue.objects.filter(workspace=w,external_source=SOURCE,
                 external_id__in=["REF-REVOKE-RACE","REF-REVOKED"]).exists(),"revoked references persisted")
+
+            # Hold an active grant beyond the candidate's lock timeout.
+            # Prove actual PostgreSQL blocking, refusal before holder release,
+            # no partial record, and a later independently authorized write.
+            timeout_entered=threading.Event()
+            timeout_pid=[]
+            original_timeout_lookup=locked_grants
+            def observe_timeout(value,request):
+                if value==scope:
+                    with connection.cursor() as cur:
+                        cur.execute("SELECT pg_backend_pid()")
+                        timeout_pid.append(cur.fetchone()[0])
+                    timeout_entered.set()
+                return original_timeout_lookup(value,request)
+            def timeout_submit():
+                try:
+                    started=time.monotonic()
+                    result=client(key).post(base,payload("REF-LOCK-TIMEOUT"),format="json")
+                    return result.status_code,time.monotonic()-started
+                finally:
+                    connections.close_all()
+            with patch(__name__+".locked_grants",observe_timeout),ThreadPoolExecutor(max_workers=1) as pool:
+                with transaction.atomic():
+                    set_grant(scope,True,token_id)
+                    pending=pool.submit(timeout_submit)
+                    expect(timeout_entered.wait(10),"timeout writer did not reach admission")
+                    deadline=time.monotonic()+4
+                    blocked=False
+                    while time.monotonic()<deadline:
+                        with connection.cursor() as cur:
+                            cur.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))",[timeout_pid[0]])
+                            blocked=cur.fetchone()[0]
+                        if blocked: break
+                        time.sleep(.05)
+                    expect(blocked,"timeout writer did not wait for grant lock")
+                    status,elapsed=pending.result(timeout=12)
+                    expect(status==503 and 5<=elapsed<12,"bounded lock timeout response invalid")
+                    print("bounded grant lock refusal",status,round(elapsed,2),"seconds",flush=True)
+            expect(not Issue.objects.filter(workspace=w,external_source=SOURCE,
+                external_id="REF-LOCK-TIMEOUT").exists(),"timed out write persisted")
+            code(c.post(base,payload("REF-AFTER-TIMEOUT"),format="json"),{201},
+                 "independent write after lock timeout")
+
 
         print("NATIVE_PLANE_FIXTURE_PASSED",flush=True)
 if __name__=="__main__":
